@@ -21,8 +21,8 @@ android {
         applicationId = "com.floatwindow.morebubblebutton"
         minSdk = 36
         targetSdk = 37
-        versionCode = 103
-        versionName = "1.7.95"
+        versionCode = 104
+        versionName = "1.7.96"
     }
 
     signingConfigs {
