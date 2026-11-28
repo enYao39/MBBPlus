@@ -1,6 +1,8 @@
 import java.util.Base64
 import java.util.Properties
 
+val minifyDebug = providers.gradleProperty("minifyDebug").map { it.toBoolean() }.orElse(false)
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -19,8 +21,8 @@ android {
         applicationId = "com.floatwindow.morebubblebutton"
         minSdk = 36
         targetSdk = 37
-        versionCode = 101
-        versionName = "1.7.93"
+        versionCode = 102
+        versionName = "1.7.94"
     }
 
     signingConfigs {
@@ -51,6 +53,12 @@ android {
 
     buildTypes {
         debug {
+            isMinifyEnabled = minifyDebug.get()
+            isShrinkResources = isMinifyEnabled
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
         release {
             isMinifyEnabled = true

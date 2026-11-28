@@ -1,0 +1,29 @@
+name: Compressed Debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, experimental]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-37' 'build-tools;36.1.0'
+      - name: Assemble compressed Debug APK
+        run: ./gradlew --no-daemon :app:assembleDebug -PminifyDebug=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoreBubbleButton-compressed-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
