@@ -61,7 +61,6 @@ public class MoreBubbleHookModule extends XposedModule {
     private static final long REDDIT_BUBBLE_TASK_CREATE_TIMEOUT_MS = 8000L;
     private static final long REDDIT_BUBBLE_MAIN_ACTIVITY_READY_DELAY_MS = 650L;
     private static final long REDDIT_BUBBLE_PENDING_INTENT_SPACING_MS = 350L;
-    private static final long REDDIT_BUBBLE_PENDING_INTENT_FINISH_DELAY_MS = 500L;
     private static View sSecondRow;
     private static final Set<String> sActivityIntentDiagnosticPackages = ConcurrentHashMap.newKeySet();
     private static final Map<String, Long> sActivityDiagnosticHookTimes = new ConcurrentHashMap<>();
@@ -94,21 +93,11 @@ public class MoreBubbleHookModule extends XposedModule {
     private static final String LUNARIS_FREEFORM_ICON =
             "desktop_mode_ic_handle_menu_floating";
 
-    private static final class PendingRedditBubbleRequest {
-        final PendingIntent pendingIntent;
-        final Runnable onStarted;
-
-        PendingRedditBubbleRequest(PendingIntent pendingIntent, Runnable onStarted) {
-            this.pendingIntent = pendingIntent;
-            this.onStarted = onStarted;
-        }
-    }
-
     private static final class PendingRedditBubbleLaunch {
         final String bubbleKey;
         final Context context;
         final long createdAt;
-        final java.util.concurrent.ConcurrentLinkedQueue<PendingRedditBubbleRequest> requests =
+        final java.util.concurrent.ConcurrentLinkedQueue<PendingIntent> requests =
                 new java.util.concurrent.ConcurrentLinkedQueue<>();
         final AtomicBoolean taskCreated = new AtomicBoolean(false);
         final AtomicBoolean deliveryScheduled = new AtomicBoolean(false);
@@ -3445,13 +3434,18 @@ public class MoreBubbleHookModule extends XposedModule {
             Runnable work = () -> {
                 try {
                     logBubbleTaskCandidates(ctx, pkg, launchUserId, reason);
-                    AtomicBoolean completionDeferred = new AtomicBoolean(false);
-                    Runnable finishLaunch = () ->
-                            finishNotificationBubbleLaunch(bubblesManager, entry);
+                    AtomicBoolean redditDeliveryQueued = new AtomicBoolean(false);
                     if (launchNotificationBubbleRoute(controller, notif, pkg,
                             finalUser, finalIntent, entryPoint, reason, upstreamCompatibility,
-                            launchUserId, completionDeferred, finishLaunch)) {
-                        if (!completionDeferred.get()) finishLaunch.run();
+                            launchUserId, redditDeliveryQueued)) {
+                        if (redditDeliveryQueued.get()) {
+                            // TaskView submission has no delivery result. Keep the notification
+                            // available for retry while closing the shade immediately.
+                            runOnSysuiMain(bubblesManager,
+                                    () -> collapseShadeFromManager(bubblesManager));
+                        } else {
+                            finishNotificationBubbleLaunch(bubblesManager, entry);
+                        }
                     } else {
                         Log.w(TAG, reason + ": no compatible app Bubble route available");
                         if (!upstreamCompatibility) launchNotificationFullscreen(entry, reason);
@@ -3479,12 +3473,12 @@ public class MoreBubbleHookModule extends XposedModule {
     private static boolean launchNotificationBubbleRoute(Object controller,
             Notification notification, String packageName, UserHandle user, Intent intent,
             Object entryPoint, String reason, boolean upstreamCompatibility,
-            int userId, AtomicBoolean completionDeferred,
-            Runnable finishAfterPendingIntent) throws Exception {
+            int userId, AtomicBoolean redditDeliveryQueued) throws Exception {
         if (upstreamCompatibility && REDDIT_PACKAGE.equals(packageName)
                 && isLunarisSystem()
                 && launchRedditBubbleTaskViewRoute(controller, notification, user,
-                userId, entryPoint, reason, completionDeferred, finishAfterPendingIntent)) {
+                userId, entryPoint, reason)) {
+            redditDeliveryQueued.set(true);
             return true;
         }
 
@@ -3517,8 +3511,7 @@ public class MoreBubbleHookModule extends XposedModule {
      */
     private static boolean launchRedditBubbleTaskViewRoute(Object controller,
             Notification notification, UserHandle user, int userId,
-            Object entryPoint, String reason,
-            AtomicBoolean completionDeferred, Runnable finishAfterPendingIntent) {
+            Object entryPoint, String reason) {
         Context context = (Context) getFieldSystemUi(controller, "mContext");
         PendingIntent notificationIntent = notification != null ? notification.contentIntent : null;
         if (context == null || user == null || notificationIntent == null) return false;
@@ -3531,9 +3524,7 @@ public class MoreBubbleHookModule extends XposedModule {
 
         PendingRedditBubbleLaunch pending = sPendingRedditBubbleLaunches.get(bubbleKey);
         if (pending != null) {
-            pending.requests.add(new PendingRedditBubbleRequest(
-                    notificationIntent, finishAfterPendingIntent));
-            completionDeferred.set(true);
+            pending.requests.add(notificationIntent);
             if (pending.taskCreated.get()) scheduleRedditBubblePendingIntentDelivery(pending,
                     REDDIT_BUBBLE_PENDING_INTENT_SPACING_MS);
             logDetailedInfo(context, reason + ": queued notification PendingIntent for Reddit Bubble taskId="
@@ -3576,24 +3567,19 @@ public class MoreBubbleHookModule extends XposedModule {
         seedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
 
         PendingRedditBubbleLaunch newPending = new PendingRedditBubbleLaunch(bubbleKey, context);
-        newPending.requests.add(new PendingRedditBubbleRequest(
-                notificationIntent, finishAfterPendingIntent));
+        newPending.requests.add(notificationIntent);
         PendingRedditBubbleLaunch existing = sPendingRedditBubbleLaunches.putIfAbsent(
                 bubbleKey, newPending);
         if (existing != null) {
-            existing.requests.add(new PendingRedditBubbleRequest(
-                    notificationIntent, finishAfterPendingIntent));
-            completionDeferred.set(true);
+            existing.requests.add(notificationIntent);
             if (existing.taskCreated.get()) scheduleRedditBubblePendingIntentDelivery(existing,
                     REDDIT_BUBBLE_PENDING_INTENT_SPACING_MS);
             return true;
         }
 
-        completionDeferred.set(true);
         if (!expandAppBubbleNewApi(controller, seedIntent, user, entryPoint,
                 REDDIT_PACKAGE, reason + ": Reddit MainActivity Bubble seed")) {
             sPendingRedditBubbleLaunches.remove(bubbleKey, newPending);
-            completionDeferred.set(false);
             logDetailedInfo(context, reason + ": Reddit MainActivity Bubble seed request failed");
             return false;
         }
@@ -3707,7 +3693,7 @@ public class MoreBubbleHookModule extends XposedModule {
         if (pending == null || sPendingRedditBubbleLaunches.get(pending.bubbleKey) != pending) {
             return;
         }
-        PendingRedditBubbleRequest request = pending.requests.poll();
+        PendingIntent request = pending.requests.poll();
         if (request == null) {
             sPendingRedditBubbleLaunches.remove(pending.bubbleKey, pending);
             pending.deliveryScheduled.set(false);
@@ -3734,7 +3720,7 @@ public class MoreBubbleHookModule extends XposedModule {
             fillInIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT
                     | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
             if (!startPendingIntentInTaskView(pending.context, pending.taskView,
-                    request.pendingIntent, fillInIntent, options, launchBounds)) {
+                    request, fillInIntent, options, launchBounds)) {
                 throw new IllegalStateException("TaskView startActivity unavailable");
             }
             logDetailedInfo(pending.context, "Reddit notification PendingIntent start request queued to "
@@ -3742,14 +3728,6 @@ public class MoreBubbleHookModule extends XposedModule {
                     + " fillInFlags=0x"
                     + Integer.toHexString(Intent.FLAG_ACTIVITY_NEW_DOCUMENT
                     | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                try {
-                    request.onStarted.run();
-                } catch (Throwable t) {
-                    Log.w(TAG, "Reddit Bubble notification completion failed: "
-                            + t.getClass().getSimpleName());
-                }
-            }, REDDIT_BUBBLE_PENDING_INTENT_FINISH_DELAY_MS);
             pending.deliveryScheduled.set(false);
             if (pending.requests.isEmpty()) {
                 sPendingRedditBubbleLaunches.remove(pending.bubbleKey, pending);
