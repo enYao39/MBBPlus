@@ -56,6 +56,9 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam;
 public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     private static final String REDDIT_PACKAGE = "com.reddit.frontpage";
+    private static final String MAIL_MASTER_PACKAGE = "com.netease.mail";
+    private static final String MIPUSH_CLICK_ACTIVITY =
+            "com.xiaomi.mipush.sdk.NotificationClickedActivity";
     private static final String REDDIT_MAIN_ACTIVITY =
             "com.reddit.launch.main.MainActivity";
     private static final long REDDIT_BUBBLE_TASK_CREATE_TIMEOUT_MS = 8000L;
@@ -3434,13 +3437,12 @@ public class MoreBubbleHookModule extends XposedModule {
             Runnable work = () -> {
                 try {
                     logBubbleTaskCandidates(ctx, pkg, launchUserId, reason);
-                    AtomicBoolean redditDeliveryQueued = new AtomicBoolean(false);
+                    AtomicBoolean preserveNotification = new AtomicBoolean(false);
                     if (launchNotificationBubbleRoute(controller, notif, pkg,
                             finalUser, finalIntent, entryPoint, reason, upstreamCompatibility,
-                            launchUserId, redditDeliveryQueued)) {
-                        if (redditDeliveryQueued.get()) {
-                            // TaskView submission has no delivery result. Keep the notification
-                            // available for retry while closing the shade immediately.
+                            launchUserId, preserveNotification)) {
+                        if (preserveNotification.get()) {
+                            // Keep the notification available until the target app handles it.
                             runOnSysuiMain(bubblesManager,
                                     () -> collapseShadeFromManager(bubblesManager));
                         } else {
@@ -3473,19 +3475,24 @@ public class MoreBubbleHookModule extends XposedModule {
     private static boolean launchNotificationBubbleRoute(Object controller,
             Notification notification, String packageName, UserHandle user, Intent intent,
             Object entryPoint, String reason, boolean upstreamCompatibility,
-            int userId, AtomicBoolean redditDeliveryQueued) throws Exception {
+            int userId, AtomicBoolean preserveNotification) throws Exception {
+        PendingIntent contentIntent = notification != null ? notification.contentIntent : null;
+        if (upstreamCompatibility && MAIL_MASTER_PACKAGE.equals(packageName) && isLunarisSystem()) {
+            preserveNotification.set(true);
+            return launchNotificationIntoExistingAppBubbleTask(controller,
+                    packageName, user, contentIntent, intent, reason, userId, true);
+        }
         if (upstreamCompatibility && REDDIT_PACKAGE.equals(packageName)
                 && isLunarisSystem()
                 && launchRedditBubbleTaskViewRoute(controller, notification, user,
                 userId, entryPoint, reason)) {
-            redditDeliveryQueued.set(true);
+            preserveNotification.set(true);
             return true;
         }
 
-        PendingIntent contentIntent = notification != null ? notification.contentIntent : null;
         if (!upstreamCompatibility && contentIntent != null
                 && launchNotificationIntoExistingAppBubbleTask(controller,
-                packageName, user, contentIntent, intent, reason)) {
+                packageName, user, contentIntent, intent, reason, userId, false)) {
             return true;
         }
 
@@ -3797,7 +3804,7 @@ public class MoreBubbleHookModule extends XposedModule {
      */
     private static boolean launchNotificationIntoExistingAppBubbleTask(Object controller,
             String packageName, UserHandle user, PendingIntent notificationPendingIntent,
-            Intent submittedIntent, String reason) {
+            Intent submittedIntent, String reason, int userId, boolean sendSeparately) {
         Context context = (Context) getFieldSystemUi(controller, "mContext");
         if (context == null || packageName == null || user == null
                 || notificationPendingIntent == null) return false;
@@ -3835,7 +3842,7 @@ public class MoreBubbleHookModule extends XposedModule {
                 }
             }
             if (bubble == null) {
-                if (promoteOverflowAppBubbleWithIntent(controller, packageName, user,
+                if (!sendSeparately && promoteOverflowAppBubbleWithIntent(controller, packageName, user,
                         bubbleKey, submittedIntent, reason)) {
                     scheduleBubbleTaskSnapshots(context, packageName, reason, "overflow-app-bubble",
                             controller, bubbleKey, submittedIntent);
@@ -3878,6 +3885,11 @@ public class MoreBubbleHookModule extends XposedModule {
                 return false;
             }
 
+            if (sendSeparately && !hasMailMasterBubbleTask(context, bubble, userId)) {
+                logDetailedInfo(context, reason + ": Mail Master patch needs an existing mail task");
+                return false;
+            }
+
             // Select the existing Bubble before sending the activity so the TaskView stays visible.
             Object bubbleData = getFieldSystemUi(controller, "mBubbleData");
             Method select = bubbleData != null
@@ -3889,6 +3901,17 @@ public class MoreBubbleHookModule extends XposedModule {
                 Method expandExisting = findMethodSystemUi(controller.getClass(),
                         "expandStackAndSelectBubble", bubble.getClass());
                 if (expandExisting != null) expandExisting.invoke(controller, bubble);
+                else if (sendSeparately) return false;
+            }
+
+            if (sendSeparately) {
+                ActivityOptions options = ActivityOptions.makeBasic();
+                setPendingIntentBackgroundStartAllowed(options);
+                notificationPendingIntent.send(options.toBundle());
+                logDetailedInfo(context, reason + ": Mail Master patch sent notification outside TaskView");
+                scheduleBubbleTaskSnapshots(context, packageName, reason, "mail-master-direct",
+                        controller, bubbleKey, submittedIntent);
+                return true;
             }
 
             ActivityOptions options = ActivityOptions.makeCustomAnimation(context,
@@ -3927,6 +3950,23 @@ public class MoreBubbleHookModule extends XposedModule {
             Log.w(TAG, reason + ": existing app Bubble TaskView route failed: " + t.getMessage());
             return false;
         }
+    }
+
+    private static boolean hasMailMasterBubbleTask(Context context, Object bubble,
+            int userId) {
+        Object id = invokeSystemUi(bubble, "getTaskId");
+        if (!(id instanceof Number taskId) || taskId.intValue() < 0) return false;
+        List<?> runningTasks = getRunningTasks(context);
+        if (runningTasks == null) return false;
+        for (Object task : runningTasks) {
+            NotificationTaskSnapshot snapshot = readNotificationTaskSnapshot(task);
+            if (snapshot == null || snapshot.taskId != taskId.intValue()
+                    || snapshot.userId != userId) continue;
+            ComponentName base = snapshot.baseActivity;
+            return base != null && MAIL_MASTER_PACKAGE.equals(base.getPackageName())
+                    && !MIPUSH_CLICK_ACTIVITY.equals(base.getClassName());
+        }
+        return false;
     }
 
     private static boolean startPendingIntentInTaskView(Context context, Object taskView,
