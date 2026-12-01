@@ -3994,6 +3994,25 @@ public class MoreBubbleHookModule extends XposedModule {
             if (sendSeparately) {
                 ActivityOptions options = ActivityOptions.makeBasic();
                 setPendingIntentBackgroundStartAllowed(options);
+                ComponentName notificationTarget = submittedIntent != null
+                        ? submittedIntent.getComponent() : null;
+                if (waitForVisibleTask && notificationTarget != null
+                        && MAIL_MASTER_PACKAGE.equals(notificationTarget.getPackageName())
+                        && MIPUSH_CLICK_ACTIVITY.equals(notificationTarget.getClassName())) {
+                    Method avoidMoveToFront = findMethodSystemUi(options.getClass(), "setAvoidMoveToFront");
+                    if (avoidMoveToFront != null) {
+                        try {
+                            avoidMoveToFront.invoke(options);
+                            logDetailedInfo(context, reason
+                                    + ": Mail Master requested background notification trampoline");
+                        } catch (ReflectiveOperationException e) {
+                            logDetailedInfo(context, reason
+                                    + ": Mail Master avoidMoveToFront failed=" + e.getClass().getSimpleName());
+                        }
+                    } else {
+                        logDetailedInfo(context, reason + ": Mail Master avoidMoveToFront unavailable");
+                    }
+                }
                 try {
                     notificationPendingIntent.send(options.toBundle());
                 } catch (Exception e) {
