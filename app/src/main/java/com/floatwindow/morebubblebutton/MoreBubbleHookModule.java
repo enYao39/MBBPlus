@@ -57,6 +57,7 @@ public class MoreBubbleHookModule extends XposedModule {
     private static final String TAG = "MoreBubbleModule";
     private static final String REDDIT_PACKAGE = "com.reddit.frontpage";
     private static final String MAIL_MASTER_PACKAGE = "com.netease.mail";
+    private static final Set<Integer> sOpeningMailBubbles = ConcurrentHashMap.newKeySet();
     private static final String MIPUSH_CLICK_ACTIVITY =
             "com.xiaomi.mipush.sdk.NotificationClickedActivity";
     private static final String REDDIT_MAIN_ACTIVITY =
@@ -3479,8 +3480,8 @@ public class MoreBubbleHookModule extends XposedModule {
         PendingIntent contentIntent = notification != null ? notification.contentIntent : null;
         if (upstreamCompatibility && MAIL_MASTER_PACKAGE.equals(packageName) && isLunarisSystem()) {
             preserveNotification.set(true);
-            return launchNotificationIntoExistingAppBubbleTask(controller,
-                    packageName, user, contentIntent, intent, reason, userId, true);
+            return launchMailMasterBubble(controller, user, userId, contentIntent,
+                    intent, entryPoint, reason);
         }
         if (upstreamCompatibility && REDDIT_PACKAGE.equals(packageName)
                 && isLunarisSystem()
@@ -3492,7 +3493,7 @@ public class MoreBubbleHookModule extends XposedModule {
 
         if (!upstreamCompatibility && contentIntent != null
                 && launchNotificationIntoExistingAppBubbleTask(controller,
-                packageName, user, contentIntent, intent, reason, userId, false)) {
+                packageName, user, contentIntent, intent, reason, userId, false, false)) {
             return true;
         }
 
@@ -3508,6 +3509,62 @@ public class MoreBubbleHookModule extends XposedModule {
 
         // Modern Shell builds replace the direct Intent overload with TYPE_APP Bubble objects.
         return expandAppBubbleNewApi(controller, intent, user, entryPoint, packageName, reason);
+    }
+
+    private static boolean launchMailMasterBubble(Object controller, UserHandle user, int userId,
+            PendingIntent notification, Intent submittedIntent, Object entryPoint, String reason) {
+        if (userId < 0 || user == null || notification == null
+                || !sOpeningMailBubbles.add(userId)) return false;
+        boolean waiting = false;
+        try {
+            if (launchNotificationIntoExistingAppBubbleTask(controller, MAIL_MASTER_PACKAGE,
+                    user, notification, submittedIntent, reason, userId, true, false)) return true;
+
+            Context context = (Context) getFieldSystemUi(controller, "mContext");
+            Object shellExecutor = getFieldSystemUi(controller, "mMainExecutor");
+            if (context == null || !(shellExecutor instanceof java.util.concurrent.Executor executor)) {
+                return false;
+            }
+            android.content.pm.LauncherApps launcherApps =
+                    context.getSystemService(android.content.pm.LauncherApps.class);
+            if (launcherApps == null) return false;
+            List<android.content.pm.LauncherActivityInfo> activities =
+                    launcherApps.getActivityList(MAIL_MASTER_PACKAGE, user);
+            if (activities.isEmpty()) {
+                Log.w(TAG, reason + ": Mail Master launcher unavailable for notification user");
+                return false;
+            }
+            Intent launcher = Intent.makeMainActivity(activities.get(0).getComponentName());
+            launcher.setPackage(MAIL_MASTER_PACKAGE);
+            launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            if (!expandAppBubbleNewApi(controller, launcher, user, entryPoint,
+                    MAIL_MASTER_PACKAGE, reason + ": Mail Master launcher Bubble")) return false;
+
+            long deadline = android.os.SystemClock.uptimeMillis() + 4000;
+            Handler handler = new Handler(Looper.getMainLooper());
+            Runnable checkReady = new Runnable() {
+                @Override
+                public void run() {
+                    if (launchNotificationIntoExistingAppBubbleTask(controller, MAIL_MASTER_PACKAGE,
+                            user, notification, submittedIntent, reason, userId, true, true)) {
+                        sOpeningMailBubbles.remove(userId);
+                    } else if (android.os.SystemClock.uptimeMillis() >= deadline) {
+                        sOpeningMailBubbles.remove(userId);
+                        Log.w(TAG, reason + ": Mail Master Bubble task did not become ready; "
+                                + "notification PendingIntent was not sent");
+                    } else {
+                        handler.postDelayed(() -> executor.execute(this), 200);
+                    }
+                }
+            };
+            waiting = handler.postDelayed(() -> executor.execute(checkReady), 200);
+            return waiting;
+        } catch (RuntimeException e) {
+            Log.w(TAG, reason + ": Mail Master Bubble launcher failed: " + e.getClass().getSimpleName());
+            return false;
+        } finally {
+            if (!waiting) sOpeningMailBubbles.remove(userId);
+        }
     }
 
     /**
@@ -3804,7 +3861,8 @@ public class MoreBubbleHookModule extends XposedModule {
      */
     private static boolean launchNotificationIntoExistingAppBubbleTask(Object controller,
             String packageName, UserHandle user, PendingIntent notificationPendingIntent,
-            Intent submittedIntent, String reason, int userId, boolean sendSeparately) {
+            Intent submittedIntent, String reason, int userId, boolean sendSeparately,
+            boolean waitForVisibleTask) {
         Context context = (Context) getFieldSystemUi(controller, "mContext");
         if (context == null || packageName == null || user == null
                 || notificationPendingIntent == null) return false;
@@ -3894,12 +3952,16 @@ public class MoreBubbleHookModule extends XposedModule {
                 return false;
             }
 
+            boolean mailTaskVisible = sendSeparately
+                    && Boolean.TRUE.equals(getFieldSystemUi(mailTask, "isVisible"));
+            if (waitForVisibleTask && !mailTaskVisible) return false;
+
             // Select the existing Bubble before sending the activity so the TaskView stays visible.
             Object bubbleData = getFieldSystemUi(controller, "mBubbleData");
             Method select = bubbleData != null
                     ? findMethodSystemUi(bubbleData.getClass(), "setSelectedBubbleAndExpandStack",
                     bubble.getClass()) : null;
-            if (sendSeparately && Boolean.TRUE.equals(getFieldSystemUi(mailTask, "isVisible"))) {
+            if (mailTaskVisible) {
                 logDetailedInfo(context, reason + ": Mail Master Bubble task is already visible");
             } else if (select != null) {
                 select.invoke(bubbleData, bubble);
@@ -3932,7 +3994,13 @@ public class MoreBubbleHookModule extends XposedModule {
             if (sendSeparately) {
                 ActivityOptions options = ActivityOptions.makeBasic();
                 setPendingIntentBackgroundStartAllowed(options);
-                notificationPendingIntent.send(options.toBundle());
+                try {
+                    notificationPendingIntent.send(options.toBundle());
+                } catch (Exception e) {
+                    Log.w(TAG, reason + ": Mail Master PendingIntent send failed: "
+                            + e.getClass().getSimpleName());
+                    return true; // The send was attempted, so polling must stop.
+                }
                 logDetailedInfo(context, reason + ": Mail Master patch sent notification outside TaskView");
                 scheduleBubbleTaskSnapshots(context, packageName, reason, "mail-master-direct",
                         controller, bubbleKey, submittedIntent);
