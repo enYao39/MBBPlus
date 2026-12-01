@@ -3885,7 +3885,8 @@ public class MoreBubbleHookModule extends XposedModule {
                 return false;
             }
 
-            if (sendSeparately && !hasMailMasterBubbleTask(context, bubble, userId)) {
+            Object mailTask = sendSeparately ? findMailMasterBubbleTask(context, bubble, userId) : null;
+            if (sendSeparately && mailTask == null) {
                 logDetailedInfo(context, reason + ": Mail Master patch needs an existing mail task");
                 return false;
             }
@@ -3895,13 +3896,28 @@ public class MoreBubbleHookModule extends XposedModule {
             Method select = bubbleData != null
                     ? findMethodSystemUi(bubbleData.getClass(), "setSelectedBubbleAndExpandStack",
                     bubble.getClass()) : null;
-            if (select != null) {
+            if (sendSeparately && Boolean.TRUE.equals(getFieldSystemUi(mailTask, "isVisible"))) {
+                logDetailedInfo(context, reason + ": Mail Master Bubble task is already visible");
+            } else if (select != null) {
                 select.invoke(bubbleData, bubble);
             } else {
                 Method expandExisting = findMethodSystemUi(controller.getClass(),
                         "expandStackAndSelectBubble", bubble.getClass());
                 if (expandExisting != null) expandExisting.invoke(controller, bubble);
-                else if (sendSeparately) return false;
+                else if (sendSeparately) {
+                    Method selectBubble = bubbleData == null ? null
+                            : findCompatibleMethodByName(bubbleData.getClass(),
+                                    "setSelectedBubble", bubble.getClass());
+                    Method setExpanded = bubbleData == null ? null
+                            : findMethodSystemUi(bubbleData.getClass(),
+                                    "setExpanded", boolean.class);
+                    if (selectBubble == null || setExpanded == null) {
+                        Log.w(TAG, reason + ": Mail Master Bubble expand API unavailable");
+                        return false;
+                    }
+                    selectBubble.invoke(bubbleData, bubble);
+                    setExpanded.invoke(bubbleData, true);
+                }
             }
 
             if (sendSeparately) {
@@ -3952,21 +3968,21 @@ public class MoreBubbleHookModule extends XposedModule {
         }
     }
 
-    private static boolean hasMailMasterBubbleTask(Context context, Object bubble,
+    private static Object findMailMasterBubbleTask(Context context, Object bubble,
             int userId) {
         Object id = invokeSystemUi(bubble, "getTaskId");
-        if (!(id instanceof Number taskId) || taskId.intValue() < 0) return false;
+        if (!(id instanceof Number taskId) || taskId.intValue() < 0) return null;
         List<?> runningTasks = getRunningTasks(context);
-        if (runningTasks == null) return false;
+        if (runningTasks == null) return null;
         for (Object task : runningTasks) {
             NotificationTaskSnapshot snapshot = readNotificationTaskSnapshot(task);
             if (snapshot == null || snapshot.taskId != taskId.intValue()
                     || snapshot.userId != userId) continue;
             ComponentName base = snapshot.baseActivity;
             return base != null && MAIL_MASTER_PACKAGE.equals(base.getPackageName())
-                    && !MIPUSH_CLICK_ACTIVITY.equals(base.getClassName());
+                    && !MIPUSH_CLICK_ACTIVITY.equals(base.getClassName()) ? task : null;
         }
-        return false;
+        return null;
     }
 
     private static boolean startPendingIntentInTaskView(Context context, Object taskView,
