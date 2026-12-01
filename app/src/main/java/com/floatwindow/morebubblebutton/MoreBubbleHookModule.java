@@ -3905,18 +3905,24 @@ public class MoreBubbleHookModule extends XposedModule {
                         "expandStackAndSelectBubble", bubble.getClass());
                 if (expandExisting != null) expandExisting.invoke(controller, bubble);
                 else if (sendSeparately) {
-                    Method selectBubble = bubbleData == null ? null
-                            : findCompatibleMethodByName(bubbleData.getClass(),
-                                    "setSelectedBubble", bubble.getClass());
-                    Method setExpanded = bubbleData == null ? null
-                            : findMethodSystemUi(bubbleData.getClass(),
-                                    "setExpanded", boolean.class);
-                    if (selectBubble == null || setExpanded == null) {
-                        Log.w(TAG, reason + ": Mail Master Bubble expand API unavailable");
-                        return false;
+                    Object notificationEntryPoint = findEntryPoint(
+                            controller.getClass().getClassLoader(), "NOTIFICATION");
+                    if (expandExistingMailMasterBubble(controller, bubble, notificationEntryPoint)) {
+                        logDetailedInfo(context, reason + ": expanded existing Mail Master App Bubble");
+                    } else {
+                        Method selectBubble = bubbleData == null ? null
+                                : findCompatibleMethodByName(bubbleData.getClass(),
+                                        "setSelectedBubble", bubble.getClass());
+                        Method setExpanded = bubbleData == null ? null
+                                : findMethodSystemUi(bubbleData.getClass(),
+                                        "setExpanded", boolean.class);
+                        if (selectBubble == null || setExpanded == null) {
+                            Log.w(TAG, reason + ": Mail Master Bubble expand API unavailable");
+                            return false;
+                        }
+                        selectBubble.invoke(bubbleData, bubble);
+                        setExpanded.invoke(bubbleData, true);
                     }
-                    selectBubble.invoke(bubbleData, bubble);
-                    setExpanded.invoke(bubbleData, true);
                 }
             }
 
@@ -3966,6 +3972,21 @@ public class MoreBubbleHookModule extends XposedModule {
             Log.w(TAG, reason + ": existing app Bubble TaskView route failed: " + t.getMessage());
             return false;
         }
+    }
+
+    private static boolean expandExistingMailMasterBubble(Object controller, Object bubble,
+            Object entryPoint) throws Exception {
+        for (Method method : controller.getClass().getDeclaredMethods()) {
+            if (!method.getName().equals("expandStackAndSelectAppBubble")) continue;
+            Class<?>[] types = method.getParameterTypes();
+            if ((types.length != 2 && types.length != 3) || !types[0].isInstance(bubble)
+                    || (entryPoint != null && !types[1].isInstance(entryPoint))) continue;
+            method.setAccessible(true);
+            if (types.length == 2) method.invoke(controller, bubble, entryPoint);
+            else method.invoke(controller, bubble, entryPoint, null);
+            return true;
+        }
+        return false;
     }
 
     private static Object findMailMasterBubbleTask(Context context, Object bubble,
