@@ -3877,8 +3877,10 @@ public class MoreBubbleHookModule extends XposedModule {
                 return false;
             }
             String bubbleKey = (String) getKey.invoke(null, packageName, user);
-            ControllerBubbleIntentResult lookup = readControllerAppBubbleIntent(controller, bubbleKey);
+            ControllerBubbleIntentResult lookup = lookupControllerAppBubble(controller, bubbleKey, false);
             Object bubble = lookup.bubble;
+            Object mailTask = null;
+            List<?> runningTasks = null;
             if (bubble == null) {
                 Object bubbleData = getFieldSystemUi(controller, "mBubbleData");
                 Object bubbles = bubbleData != null
@@ -3888,17 +3890,25 @@ public class MoreBubbleHookModule extends XposedModule {
                         Object isAppBubble = invokeSystemUi(candidate, "isAppBubble");
                         Object candidatePackage = invokeSystemUi(candidate, "getPackageName");
                         Object candidateKey = getBubbleKey(candidate);
-                        if (Boolean.TRUE.equals(isAppBubble)
-                                && packageName.equals(candidatePackage)
-                                && (bubbleKey.equals(candidateKey)
-                                || (sendSeparately && candidateKey instanceof String
-                                && findMailMasterBubbleTask(context, candidate, userId) != null))) {
-                            bubble = candidate;
-                            bubbleKey = (String) candidateKey;
-                            logDetailedInfo(context, reason
-                                    + ": found existing app Bubble key=" + bubbleKey);
-                            break;
+                        if (!Boolean.TRUE.equals(isAppBubble)
+                                || !packageName.equals(candidatePackage)
+                                || !(candidateKey instanceof String)) continue;
+                        if (!bubbleKey.equals(candidateKey)) {
+                            if (!sendSeparately) continue;
+                            Object id = invokeSystemUi(candidate, "getTaskId");
+                            if (!(id instanceof Number taskId) || taskId.intValue() < 0) continue;
+                            if (runningTasks == null) {
+                                runningTasks = getRunningTasks(context);
+                                if (runningTasks == null) runningTasks = java.util.Collections.emptyList();
+                            }
+                            mailTask = findMailMasterBubbleTask(taskId.intValue(), userId, runningTasks);
+                            if (mailTask == null) continue;
                         }
+                        bubble = candidate;
+                        bubbleKey = (String) candidateKey;
+                        logDetailedInfo(context, reason
+                                + ": found existing app Bubble key=" + bubbleKey);
+                        break;
                     }
                 }
             }
@@ -3946,7 +3956,13 @@ public class MoreBubbleHookModule extends XposedModule {
                 return false;
             }
 
-            Object mailTask = sendSeparately ? findMailMasterBubbleTask(context, bubble, userId) : null;
+            if (sendSeparately && mailTask == null) {
+                Object id = invokeSystemUi(bubble, "getTaskId");
+                if (id instanceof Number taskId && taskId.intValue() >= 0) {
+                    if (runningTasks == null) runningTasks = getRunningTasks(context);
+                    mailTask = findMailMasterBubbleTask(taskId.intValue(), userId, runningTasks);
+                }
+            }
             if (sendSeparately && mailTask == null) {
                 logDetailedInfo(context, reason + ": Mail Master patch needs an existing mail task");
                 return false;
@@ -4060,15 +4076,11 @@ public class MoreBubbleHookModule extends XposedModule {
         return false;
     }
 
-    private static Object findMailMasterBubbleTask(Context context, Object bubble,
-            int userId) {
-        Object id = invokeSystemUi(bubble, "getTaskId");
-        if (!(id instanceof Number taskId) || taskId.intValue() < 0) return null;
-        List<?> runningTasks = getRunningTasks(context);
+    private static Object findMailMasterBubbleTask(int taskId, int userId, List<?> runningTasks) {
         if (runningTasks == null) return null;
         for (Object task : runningTasks) {
             NotificationTaskSnapshot snapshot = readNotificationTaskSnapshot(task);
-            if (snapshot == null || snapshot.taskId != taskId.intValue()
+            if (snapshot == null || snapshot.taskId != taskId
                     || snapshot.userId != userId) continue;
             if (!Boolean.TRUE.equals(getFieldSystemUi(task, "isAppBubble"))) return null;
             ComponentName base = snapshot.baseActivity;
@@ -4704,7 +4716,8 @@ public class MoreBubbleHookModule extends XposedModule {
             handler.postDelayed(() -> {
                 try {
                     if (controller != null && bubbleKey != null) {
-                        ControllerBubbleIntentResult lookup = readControllerAppBubbleIntent(controller, bubbleKey);
+                        ControllerBubbleIntentResult lookup = lookupControllerAppBubble(
+                                controller, bubbleKey, true);
                         logDiagnosticInfo(reason + ": Bubble Controller lookup api=" + api
                                 + " elapsedMs=" + delayMs + " bubbleKey=" + bubbleKey
                                 + " result=" + lookup.status
@@ -4784,8 +4797,8 @@ public class MoreBubbleHookModule extends XposedModule {
         String intentMembers = "none";
     }
 
-    private static ControllerBubbleIntentResult readControllerAppBubbleIntent(
-            Object controller, String bubbleKey) {
+    private static ControllerBubbleIntentResult lookupControllerAppBubble(
+            Object controller, String bubbleKey, boolean inspectIntent) {
         ControllerBubbleIntentResult result = new ControllerBubbleIntentResult();
         try {
             Object bubbleData = getFieldSystemUi(controller, "mBubbleData");
@@ -4837,6 +4850,10 @@ public class MoreBubbleHookModule extends XposedModule {
             }
             result.matchedKey = String.valueOf(getBubbleKey(bubble));
             result.bubble = bubble;
+            if (!inspectIntent) {
+                result.status = "ok";
+                return result;
+            }
             result.bubbleClass = bubble.getClass().getName();
             inspectBubbleIntentAccessors(bubble, result);
             result.status = result.intent == null
