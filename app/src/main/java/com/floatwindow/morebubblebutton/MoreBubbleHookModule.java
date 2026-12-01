@@ -3832,10 +3832,13 @@ public class MoreBubbleHookModule extends XposedModule {
                         Object candidateKey = getBubbleKey(candidate);
                         if (Boolean.TRUE.equals(isAppBubble)
                                 && packageName.equals(candidatePackage)
-                                && bubbleKey.equals(candidateKey)) {
+                                && (bubbleKey.equals(candidateKey)
+                                || (sendSeparately && candidateKey instanceof String
+                                && findMailMasterBubbleTask(context, candidate, userId) != null))) {
                             bubble = candidate;
+                            bubbleKey = (String) candidateKey;
                             logDetailedInfo(context, reason
-                                    + ": found existing app Bubble by exact user-specific key");
+                                    + ": found existing app Bubble key=" + bubbleKey);
                             break;
                         }
                     }
@@ -3999,6 +4002,7 @@ public class MoreBubbleHookModule extends XposedModule {
             NotificationTaskSnapshot snapshot = readNotificationTaskSnapshot(task);
             if (snapshot == null || snapshot.taskId != taskId.intValue()
                     || snapshot.userId != userId) continue;
+            if (!Boolean.TRUE.equals(getFieldSystemUi(task, "isAppBubble"))) return null;
             ComponentName base = snapshot.baseActivity;
             return base != null && MAIL_MASTER_PACKAGE.equals(base.getPackageName())
                     && !MIPUSH_CLICK_ACTIVITY.equals(base.getClassName()) ? task : null;
